@@ -23,6 +23,8 @@ const DOORS = {
 };
 // Per-car corrections to the door search, only where a model needs them.
 const DOOR_TUNE = {
+    revuelto: { cleanContours: true, depth: .3, fixedRearGlass: true, fixedSill: true },
+    laferrari: { weldedContour: true },
     "huracan-evo": { depth: .37 },
     "mustang-rtr": { cleanContours: true, depth: .43, reach: .18, sliceShare: .3 }
 };
@@ -241,6 +243,7 @@ function scanCar(s3, eye, dims, kind, spot) {
 // sliced, so the cut is exactly the car's own shut line.
 // ---------------------------------------------------------------------------
 function findDoorParts(s3, eye, dims, kind, tune = {}) {
+    if (tune.weldedContour) return ferrariDoorParts(s3, dims);
     const car = s3.player;
     car.updateMatrixWorld(true);
     const inv = new M4().copy(car.matrixWorld).invert(), m = new M4, v = new V3, box = new Box3;
@@ -254,6 +257,7 @@ function findDoorParts(s3, eye, dims, kind, tune = {}) {
         if (!obj.material?.isMeshStandardMaterial || obj.material.depthWrite === false && !obj.material.transparent) return;
         if (tune.cleanContours && /engine|exhaust|steering|seat|dashboard/i.test(obj.name + " " + obj.material.name)) return;
         const geo = obj.geometry;
+        if (tune.fixedSill && /calliper|grille/i.test(obj.name + ` ` + obj.material.name)) return;
         if (!geo.boundingBox) geo.computeBoundingBox();
         box.copy(geo.boundingBox).applyMatrix4(m.multiplyMatrices(inv, obj.matrixWorld));
         if (box.min.x > -.2 || box.max.z < zLo || box.min.z > zHi || box.max.y < .05) return;
@@ -384,6 +388,8 @@ function findDoorParts(s3, eye, dims, kind, tune = {}) {
         let sp;
         for (let t = 0; t < tris; t++) {
             const i0 = idx ? idx[t * 3] : t * 3, i1 = idx ? idx[t * 3 + 1] : t * 3 + 1, i2 = idx ? idx[t * 3 + 2] : t * 3 + 2, r = root[i0];
+            // The rear quarter pane is a separate fixed shell, not door glass.
+            if (tune.fixedRearGlass && item.clear && cmin[r] > .05) { rest.push(i0, i1, i2); continue; }
             if (!bad[r]) { door.push(i0, i1, i2); continue; }
             // A strip that runs on past the door (window trim, belt line): cut it at the door's own edges.
             if (bad[r] === 1 && !tune.noTrim && cmax[r] > env.zmin + .2 && cmin[r] < env.zmax - .2 && (sp ??= splitter(mesh.geometry, local, n))) {
@@ -423,6 +429,38 @@ function findDoorParts(s3, eye, dims, kind, tune = {}) {
     }
     env.hingeX = -(outer > 0 ? outer : dims.body) + .03;
     return { parts, env, skins: skins.length };
+}
+
+// This model welds the door skin to the front body. Cut its actual tapered
+// shut line instead of selecting the disconnected rear air-intake panel.
+function ferrariDoorParts(s3, dims) {
+    const car = s3.player, inv = new M4().copy(car.matrixWorld).invert(), m = new M4, v = new V3;
+    const skip = new Set;
+    for (const w of s3.playerWheels) w.mesh.traverse(o => skip.add(o));
+    s3.steeringWheel?.traverse(o => skip.add(o));
+    const parts = [], env = { zmin: -1.02, zmax: .43, ymin: .24, ymax: 1.08, xmin: -.98, xmax: -.58, hingeX: -.84 };
+    car.traverse(mesh => {
+        if (!mesh.isMesh || skip.has(mesh) || Array.isArray(mesh.material) || !mesh.geometry?.attributes?.position || /seat|steering|engine|wheel|brake|calliper|caliper|chassis|grid/i.test(mesh.name)) return;
+        const geo = mesh.geometry, p = geo.attributes.position, n = p.count, local = new Float32Array(n * 3);
+        m.multiplyMatrices(inv, mesh.matrixWorld);
+        for (let i = 0; i < n; i++) v.fromBufferAttribute(p, i).applyMatrix4(m), local.set([v.x, v.y, v.z], i * 3);
+        const sp = splitter(geo, local, n);
+        if (!sp) return;
+        const door = [], rest = [], idx = geo.index?.array, count = idx?.length ?? n;
+        const front = y => lerp(-.83, -.67, clamp((y - .65) / .4, 0, 1));
+        const rear = y => lerp(.26, .43, clamp((y - .24) / .5, 0, 1));
+        const inner = y => lerp(-.75, -.48, clamp((y - .72) / .34, 0, 1));
+        for (let i = 0; i < count; i += 3) {
+            let poly = [idx ? idx[i] : i, idx ? idx[i + 1] : i + 1, idx ? idx[i + 2] : i + 2];
+            for (const dist of [i => sp.Y(i) - .24, i => 1.08 - sp.Y(i), i => sp.Z(i) - front(sp.Y(i)), i => rear(sp.Y(i)) - sp.Z(i), i => inner(sp.Y(i)) - sp.X(i)]) {
+                if (poly.length < 3) break;
+                poly = sp.cut(poly, dist, rest);
+            }
+            if (poly.length > 2) sp.fan(poly, door);
+        }
+        if (door.length) parts.push({ mesh, door, rest, attrs: sp.attrs() });
+    });
+    return parts.length ? { parts, env, skins: 1 } : null;
 }
 
 // Splits triangles along a surface, blending every vertex attribute at the new points.
@@ -479,7 +517,7 @@ function subGeometry(source, indices, attrs) {
     return geo;
 }
 
-function buildDoor(s3, parts, dims, kind, eye, jamb, env) {
+function buildDoor(s3, parts, dims, kind, eye, jamb, env, tune = {}) {
     const car = s3.player, pivot = new Group;
     pivot.name = `driver-door`;
     const hingeZ = dims.doorFront + .04;
@@ -511,6 +549,22 @@ function buildDoor(s3, parts, dims, kind, eye, jamb, env) {
     // Dark panels on the three cut faces (hinge post, lock post and sill), so the
     // open doorway shows a door frame instead of the hollow inside of the body.
     let caps = null;
+    let sill = null;
+    if (tune.fixedSill && env) {
+        // A solid black threshold below the leaf; attached to the body only.
+        const z0 = env.zmin + .03, z1 = env.zmax - .03;
+        const outer = env.xmin + .045, inner = outer + .22, top = env.ymin - .012, bottom = Math.max(.07, top - .055);
+        const points = [], quad = (a,b,c,d) => points.push(...a,...b,...c,...a,...c,...d);
+        quad([outer,top,z0+.08],[inner,top,z0],[inner,top,z1],[outer,top,z1-.08]);
+        quad([outer,top,z0+.08],[outer,top,z1-.08],[outer+.025,bottom,z1-.08],[outer+.025,bottom,z0+.08]);
+        quad([inner,top,z0],[outer,top,z0+.08],[outer+.025,bottom,z0+.08],[inner,bottom,z0]);
+        quad([outer,top,z1-.08],[inner,top,z1],[inner,bottom,z1],[outer+.025,bottom,z1-.08]);
+        const geo = new BufGeo;
+        geo.setAttribute(`position`, new BufAttr(new Float32Array(points),3)), geo.computeVertexNormals();
+        sill = new Mesh(geo, new Std({ color: 0x08090b, roughness: .72, metalness: .12, side: 2 }));
+        sill.name = `fixed-black-door-sill`, sill.userData.noDamage = true;
+        sill.receiveShadow = true, car.add(sill);
+    }
     if (jamb) {
         const { NB, low, high, inner } = jamb, pos = [], limit = -(dims.body - .01);
         const fill = arr => {
@@ -581,6 +635,7 @@ function buildDoor(s3, parts, dims, kind, eye, jamb, env) {
             }
             setBoth(false);
             if (caps) caps.geometry.dispose(), caps.material.dispose(), caps.removeFromParent();
+            if (sill) sill.geometry.dispose(), sill.material.dispose(), sill.removeFromParent();
             pivot.removeFromParent();
         }
     };
@@ -899,7 +954,7 @@ export async function runLobby({ scene: s3, audio, surface, car: carKey, eyes, l
     const scan = scanCar(s3, eye, dims, kind, spot);
     const found = findDoorParts(s3, eye, dims, kind, { ...DOOR_TUNE[carKey], ...(window.__doorDebug ? { debug: window.__doorDebug } : null) });
     if (found) dims.doorFront = found.env.zmin, dims.doorRear = found.env.zmax;
-    const door = buildDoor(s3, found?.parts ?? scan.parts, dims, kind, eye, found ? null : scan.jamb, found?.env);
+    const door = buildDoor(s3, found?.parts ?? scan.parts, dims, kind, eye, found ? null : scan.jamb, found?.env, DOOR_TUNE[carKey]);
     const buttonStyle = BUTTON_STYLE[carKey] ?? (FLIP.has(carKey) ? `lambo` : `plain`);
     const skipParts = new Set;
     for (const w of s3.playerWheels) w.mesh.traverse(o => skipParts.add(o));
